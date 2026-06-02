@@ -5,6 +5,7 @@ from pathlib import Path
 from datetime import date, datetime, timedelta
 import hashlib
 import io
+import json
 
 try:
     from reportlab.lib.pagesizes import A4
@@ -249,6 +250,7 @@ def init_db():
     cur.execute("""CREATE TABLE IF NOT EXISTS capas(id INTEGER PRIMARY KEY AUTOINCREMENT,audit_ref TEXT,branch TEXT,criterion TEXT,category TEXT,finding TEXT,nc_type TEXT,priority TEXT,corrective_action TEXT,responsible_person TEXT,due_date TEXT,status TEXT,evidence_path TEXT,verification_comment TEXT,created_at TEXT)""")
     cur.execute("""CREATE TABLE IF NOT EXISTS schedules(id INTEGER PRIMARY KEY AUTOINCREMENT,branch TEXT,auditor TEXT,planned_date TEXT,criterion TEXT,status TEXT DEFAULT 'Planned',created_at TEXT)""")
     cur.execute("""CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT)""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS audit_drafts(id INTEGER PRIMARY KEY AUTOINCREMENT,draft_ref TEXT UNIQUE,branch TEXT,auditor TEXT,auditee TEXT,audit_date TEXT,criterion TEXT,auditor_signature TEXT,auditee_signature TEXT,draft_json TEXT,saved_by TEXT,status TEXT DEFAULT 'Draft',created_at TEXT,updated_at TEXT)""")
     # Safe migrations for older databases
     cur.execute("PRAGMA table_info(audits)")
     audit_cols = [row[1] for row in cur.fetchall()]
@@ -395,8 +397,54 @@ if st.sidebar.button("Logout"): st.session_state.logged_in=False; st.session_sta
 if selected=="New Audit":
     if role() not in ["QHSE","Admin"]: st.error("Only QHSE users and Admin can submit audits."); st.stop()
     st.header("New Audit")
+    st.info("Use **Save Draft** to keep an unfinished audit. You can reopen it later from the saved draft list before final submission.")
+
+    # =====================================================
+    # SAVED DRAFT PICKER
+    # =====================================================
+    if role() == "Admin":
+        drafts = query_df("SELECT * FROM audit_drafts WHERE status='Draft' ORDER BY updated_at DESC")
+    else:
+        drafts = query_df("SELECT * FROM audit_drafts WHERE status='Draft' AND saved_by=? ORDER BY updated_at DESC", (current_user().get('username'),))
+
+    if not drafts.empty:
+        st.subheader("Continue Saved Audit Draft")
+        draft_labels = [f"{r['draft_ref']} | {r['branch']} | {r['criterion']} | Saved: {r['updated_at']}" for _, r in drafts.iterrows()]
+        selected_draft_label = st.selectbox("Saved incomplete audits", draft_labels)
+        selected_draft_ref = selected_draft_label.split(" | ")[0]
+        drow = drafts[drafts['draft_ref'] == selected_draft_ref].iloc[0]
+        c_load, c_delete = st.columns(2)
+        if c_load.button("Load Saved Draft"):
+            st.session_state["audit_header_data"] = {
+                "audit_ref": drow['draft_ref'],
+                "branch": drow['branch'],
+                "auditor": drow['auditor'],
+                "auditee": drow['auditee'],
+                "audit_date": drow['audit_date'],
+                "criterion": drow['criterion'],
+                "auditor_signature": drow['auditor_signature'],
+                "auditee_signature": drow['auditee_signature']
+            }
+            try:
+                st.session_state["audit_draft_rows"] = json.loads(drow['draft_json'] or "[]")
+            except Exception:
+                st.session_state["audit_draft_rows"] = []
+            st.success("Draft loaded. Continue the checklist below.")
+            st.rerun()
+        if c_delete.button("Delete Selected Draft"):
+            update("DELETE FROM audit_drafts WHERE draft_ref=?", (selected_draft_ref,))
+            st.success("Draft deleted.")
+            st.rerun()
+
     with st.form("audit_header_form"):
-        branch=branch_picker("Branch Name", "audit_branch"); auditor=st.text_input("Auditor Name",value=current_user().get('full_name','')); auditee=st.text_input("Auditee / Branch Manager Name"); audit_date=st.date_input("Date of Audit",value=date.today()); criterion=st.selectbox("Audit Criterion",list(CHECKLISTS.keys())); auditor_sig=st.text_input("Auditor Digital Signature"); auditee_sig=st.text_input("Auditee / Branch Manager Digital Signature"); load=st.form_submit_button("Load Checklist")
+        branch=branch_picker("Branch Name", "audit_branch")
+        auditor=st.text_input("Auditor Name",value=current_user().get('full_name',''))
+        auditee=st.text_input("Auditee / Branch Manager Name")
+        audit_date=st.date_input("Date of Audit",value=date.today())
+        criterion=st.selectbox("Audit Criterion",list(CHECKLISTS.keys()))
+        auditor_sig=st.text_input("Auditor Digital Signature")
+        auditee_sig=st.text_input("Auditee / Branch Manager Digital Signature")
+        load=st.form_submit_button("Load Checklist")
     if load:
         if not branch:
             st.error("Please enter a branch name before loading the checklist.")
@@ -411,23 +459,88 @@ if selected=="New Audit":
             "auditor_signature": auditor_sig,
             "auditee_signature": auditee_sig
         }
+        st.session_state["audit_draft_rows"] = []
+
+    def _saved_row_defaults(saved_rows, index):
+        if isinstance(saved_rows, list) and len(saved_rows) >= index:
+            return saved_rows[index-1] or {}
+        return {}
+
+    def _save_or_keep_upload(uploaded_file, existing_path, prefix):
+        if uploaded_file:
+            return save_file(uploaded_file, PHOTO_DIR, prefix)
+        return existing_path or ""
+
     if st.session_state["audit_header_data"]:
-        h=st.session_state['audit_header_data']; checklist=CHECKLISTS[h['criterion']]; st.subheader(f"{h['criterion']} Checklist"); st.info("Scoring: No NC = 10 | Minor NC = -5 | Major NC = -10 | Observation = 6")
+        h=st.session_state['audit_header_data']
+        checklist=CHECKLISTS[h['criterion']]
+        saved_rows_state = st.session_state.get("audit_draft_rows", [])
+        st.subheader(f"{h['criterion']} Checklist")
+        st.info("Scoring: No NC = 10 | Minor NC = -5 | Major NC = -10 | Observation = 6")
+        st.warning("Press **Save Draft** before leaving the page if the audit is not complete. Press **Submit Final Audit** only when finished.")
         rows=[]
         with st.form("audit_form"):
             for i,(category,question) in enumerate(checklist,1):
-                st.markdown('<div class="audit-card">',unsafe_allow_html=True); st.markdown(f'<div class="question-title">{i}. {question}</div>',unsafe_allow_html=True); st.markdown(f'<div class="category-text">Category: {category}</div>',unsafe_allow_html=True)
-                response=st.radio("Outcome",RESPONSES,key=f"resp_{h['audit_ref']}_{i}",horizontal=True); comment=st.text_area("Comment / Finding",key=f"comment_{h['audit_ref']}_{i}"); photo1=st.file_uploader("Upload Audit Picture 1",type=['jpg','jpeg','png'],key=f"photo1_{h['audit_ref']}_{i}"); photo2=st.file_uploader("Upload Audit Picture 2",type=['jpg','jpeg','png'],key=f"photo2_{h['audit_ref']}_{i}"); photo3=st.file_uploader("Upload Audit Picture 3",type=['jpg','jpeg','png'],key=f"photo3_{h['audit_ref']}_{i}"); note=st.text_area("Photo Annotation Note",key=f"annot_{h['audit_ref']}_{i}",placeholder="Describe what to circle/mark in the photo."); priority=st.selectbox("CAPA Priority if NC/Observation",PRIORITIES,key=f"prio_{i}"); resp_person=st.text_input("Responsible Person if CAPA required",key=f"resp_person_{i}"); due=st.date_input("CAPA Due Date",value=date.today()+timedelta(days=7),key=f"due_{i}")
-                rows.append(dict(category=category,question=question,response=response,nc_type=response if response in NC_TYPES else '',score=SCORING[response],comment=comment,photo1=photo1,photo2=photo2,photo3=photo3,note=note,priority=priority,resp_person=resp_person,due=due.isoformat()))
+                defaults = _saved_row_defaults(saved_rows_state, i)
+                default_response = defaults.get('response', RESPONSES[0])
+                default_response_index = RESPONSES.index(default_response) if default_response in RESPONSES else 0
+                default_priority = defaults.get('priority', PRIORITIES[1])
+                default_priority_index = PRIORITIES.index(default_priority) if default_priority in PRIORITIES else 1
+                default_due = defaults.get('due', (date.today()+timedelta(days=7)).isoformat())
+                try:
+                    default_due_date = pd.to_datetime(default_due).date()
+                except Exception:
+                    default_due_date = date.today()+timedelta(days=7)
+
+                st.markdown('<div class="audit-card">',unsafe_allow_html=True)
+                st.markdown(f'<div class="question-title">{i}. {question}</div>',unsafe_allow_html=True)
+                st.markdown(f'<div class="category-text">Category: {category}</div>',unsafe_allow_html=True)
+                response=st.radio("Outcome",RESPONSES,key=f"resp_{h['audit_ref']}_{i}",horizontal=True,index=default_response_index)
+                comment=st.text_area("Comment / Finding",key=f"comment_{h['audit_ref']}_{i}",value=defaults.get('comment',''))
+                existing1, existing2, existing3 = defaults.get('photo1_path',''), defaults.get('photo2_path',''), defaults.get('photo3_path','')
+                if existing1 or existing2 or existing3:
+                    st.caption("Saved draft photo(s) already stored. Upload a new photo only if you want to replace/add.")
+                photo1=st.file_uploader("Upload Audit Picture 1",type=['jpg','jpeg','png'],key=f"photo1_{h['audit_ref']}_{i}")
+                photo2=st.file_uploader("Upload Audit Picture 2",type=['jpg','jpeg','png'],key=f"photo2_{h['audit_ref']}_{i}")
+                photo3=st.file_uploader("Upload Audit Picture 3",type=['jpg','jpeg','png'],key=f"photo3_{h['audit_ref']}_{i}")
+                note=st.text_area("Photo Annotation Note",key=f"annot_{h['audit_ref']}_{i}",placeholder="Describe what to circle/mark in the photo.",value=defaults.get('note',''))
+                priority=st.selectbox("CAPA Priority if NC/Observation",PRIORITIES,key=f"prio_{h['audit_ref']}_{i}",index=default_priority_index)
+                resp_person=st.text_input("Responsible Person if CAPA required",key=f"resp_person_{h['audit_ref']}_{i}",value=defaults.get('resp_person',''))
+                due=st.date_input("CAPA Due Date",value=default_due_date,key=f"due_{h['audit_ref']}_{i}")
+                rows.append(dict(category=category,question=question,response=response,nc_type=response if response in NC_TYPES else '',score=SCORING[response],comment=comment,photo1=photo1,photo2=photo2,photo3=photo3,photo1_path=existing1,photo2_path=existing2,photo3_path=existing3,note=note,priority=priority,resp_person=resp_person,due=due.isoformat()))
                 st.markdown('</div>',unsafe_allow_html=True)
-            submitted=st.form_submit_button("Submit Audit")
+            c_save, c_submit = st.columns(2)
+            save_draft = c_save.form_submit_button("Save Draft")
+            submitted = c_submit.form_submit_button("Submit Final Audit")
+
+        if save_draft:
+            draft_rows=[]
+            for i,r in enumerate(rows,1):
+                p1=_save_or_keep_upload(r['photo1'],r.get('photo1_path',''),f"DRAFT_{h['audit_ref']}_{i}_1")
+                p2=_save_or_keep_upload(r['photo2'],r.get('photo2_path',''),f"DRAFT_{h['audit_ref']}_{i}_2")
+                p3=_save_or_keep_upload(r['photo3'],r.get('photo3_path',''),f"DRAFT_{h['audit_ref']}_{i}_3")
+                draft_rows.append({
+                    'category':r['category'],'question':r['question'],'response':r['response'],'nc_type':r['nc_type'],'score':r['score'],'comment':r['comment'],
+                    'photo1_path':p1,'photo2_path':p2,'photo3_path':p3,'note':r['note'],'priority':r['priority'],'resp_person':r['resp_person'],'due':r['due']
+                })
+            update("""INSERT OR REPLACE INTO audit_drafts(draft_ref,branch,auditor,auditee,audit_date,criterion,auditor_signature,auditee_signature,draft_json,saved_by,status,created_at,updated_at)
+                      VALUES(?,?,?,?,?,?,?,?,?,?, 'Draft', COALESCE((SELECT created_at FROM audit_drafts WHERE draft_ref=?), ?), ?)""",
+                   (h['audit_ref'],h['branch'],h['auditor'],h['auditee'],h['audit_date'],h['criterion'],h['auditor_signature'],h['auditee_signature'],json.dumps(draft_rows),current_user().get('username'),h['audit_ref'],datetime.now().isoformat(),datetime.now().isoformat()))
+            st.session_state["audit_draft_rows"] = draft_rows
+            st.success(f"Draft saved successfully. Draft Ref: {h['audit_ref']}")
+
         if submitted:
             total=0
             for i,r in enumerate(rows,1):
-                total+=r['score']; img=save_file(r['photo1'],PHOTO_DIR,f"{h['audit_ref']}_{i}_1"); img2=save_file(r['photo2'],PHOTO_DIR,f"{h['audit_ref']}_{i}_2"); img3=save_file(r['photo3'],PHOTO_DIR,f"{h['audit_ref']}_{i}_3")
+                total+=r['score']
+                img=_save_or_keep_upload(r['photo1'],r.get('photo1_path',''),f"{h['audit_ref']}_{i}_1")
+                img2=_save_or_keep_upload(r['photo2'],r.get('photo2_path',''),f"{h['audit_ref']}_{i}_2")
+                img3=_save_or_keep_upload(r['photo3'],r.get('photo3_path',''),f"{h['audit_ref']}_{i}_3")
                 execute("""INSERT INTO audits(audit_ref,branch,auditor,auditee,audit_date,criterion,category,question,response,nc_type,score,comment,image_path,image_path_2,image_path_3,annotation_note,auditor_signature,auditee_signature,submitted_by,submitted_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",(h['audit_ref'],h['branch'],h['auditor'],h['auditee'],h['audit_date'],h['criterion'],r['category'],r['question'],r['response'],r['nc_type'],r['score'],r['comment'],img,img2,img3,r['note'],h['auditor_signature'],h['auditee_signature'],current_user().get('username'),datetime.now().isoformat()))
-                if r['response'] in NC_TYPES: execute("""INSERT INTO capas(audit_ref,branch,criterion,category,finding,nc_type,priority,corrective_action,responsible_person,due_date,status,evidence_path,verification_comment,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",(h['audit_ref'],h['branch'],h['criterion'],r['category'],r['question'],r['response'],r['priority'],'',r['resp_person'],r['due'],'Open','','',datetime.now().isoformat()))
-            x=pct(total,len(rows)); st.success(f"Audit submitted. Ref: {h['audit_ref']}"); st.metric("Criterion Score",f"{x}%"); st.metric("Rating",rate(x)); st.session_state["audit_header_data"] = None
+                if r['response'] in NC_TYPES:
+                    execute("""INSERT INTO capas(audit_ref,branch,criterion,category,finding,nc_type,priority,corrective_action,responsible_person,due_date,status,evidence_path,verification_comment,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",(h['audit_ref'],h['branch'],h['criterion'],r['category'],r['question'],r['response'],r['priority'],'',r['resp_person'],r['due'],'Open','','',datetime.now().isoformat()))
+            update("UPDATE audit_drafts SET status='Submitted', updated_at=? WHERE draft_ref=?", (datetime.now().isoformat(), h['audit_ref']))
+            x=pct(total,len(rows)); st.success(f"Audit submitted. Ref: {h['audit_ref']}"); st.metric("Criterion Score",f"{x}%"); st.metric("Rating",rate(x)); st.session_state["audit_header_data"] = None; st.session_state["audit_draft_rows"] = []
 
 elif selected=="CAPA Tracker":
     st.header("CAPA Tracker"); capas=query_df("SELECT * FROM capas ORDER BY id DESC")
